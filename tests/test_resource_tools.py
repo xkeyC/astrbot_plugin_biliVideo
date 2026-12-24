@@ -191,3 +191,89 @@ async def test_live_room_tool_accepts_room_link_and_uid(monkeypatch):
 
     missing = json.loads(await plugin.bilibili_get_live_room(None, "uid 5"))
     assert missing["success"] is False and "没有开通直播间" in missing["error"]
+
+
+def _codec(name, base, hosts, qn=250):
+    return {
+        "codec_name": name,
+        "current_qn": qn,
+        "accept_qn": [10000, 400, 250],
+        "base_url": base,
+        "url_info": [{"host": h, "extra": "expires=1798090453&sign=x"} for h in hosts],
+    }
+
+
+PLAY_INFO = {
+    "room_id": 545068,
+    "live_status": 1,
+    "playurl_info": {
+        "playurl": {
+            "g_qn_desc": [{"qn": 250, "desc": "超清"}, {"qn": 10000, "desc": "原画"}],
+            "stream": [
+                {"protocol_name": "http_hls", "format": [
+                    {"format_name": "fmp4", "codec": [_codec("avc", "/f.m3u8?", ["https://h3"])]},
+                    {"format_name": "ts", "codec": [_codec("hevc", "/h.m3u8?", ["https://h2"]), _codec("avc", "/t.m3u8?", ["https://h2"])]},
+                ]},
+                {"protocol_name": "http_stream", "format": [
+                    {"format_name": "flv", "codec": [_codec("avc", "/a.flv?", ["https://h1", "https://h1b"])]},
+                ]},
+            ],
+        }
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_get_live_stream_prefers_flv_avc(monkeypatch):
+    async def fake_request(url, params=None, cookies=None, wbi=False):
+        assert params["room_id"] == 545068
+        return {"code": 0, "data": PLAY_INFO}
+
+    monkeypatch.setattr(bilibili_resources, "request_json", fake_request)
+    result = await bilibili_resources.get_live_stream(545068)
+    assert result["streams"] == [
+        {"format": "flv", "codec": "avc", "url": "https://h1/a.flv?expires=1798090453&sign=x",
+         "backup_url": "https://h1b/a.flv?expires=1798090453&sign=x"},
+        {"format": "hls_ts", "codec": "avc", "url": "https://h2/t.m3u8?expires=1798090453&sign=x"},
+    ]
+    assert result["quality"] == {"qn": 250, "desc": "超清"}
+    assert result["accept_quality"][0] == {"qn": 10000, "desc": "原画"}
+    assert result["expires_at"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data, message",
+    [
+        ({"room_id": 5440, "live_status": 2, "playurl_info": None}, "轮播中"),
+        ({"room_id": 1, "live_status": 0}, "未开播"),
+        ({"room_id": 1, "is_locked": True}, "封禁"),
+        ({"room_id": 1, "encrypted": True, "pwd_verified": False}, "加密"),
+    ],
+)
+async def test_get_live_stream_rejects_unplayable_rooms(monkeypatch, data, message):
+    async def fake_request(url, params=None, cookies=None, wbi=False):
+        return {"code": 0, "data": data}
+
+    monkeypatch.setattr(bilibili_resources, "request_json", fake_request)
+    with pytest.raises(RuntimeError, match=message):
+        await bilibili_resources.get_live_stream(1)
+
+
+@pytest.mark.asyncio
+async def test_live_stream_tool_returns_ffmpeg_template(monkeypatch):
+    async def fake_live_room(room_id, cookies=None):
+        return {"room_id": 545068, "title": "t", "anchor": {"name": "a"}, "url": "https://live.bilibili.com/545068"}
+
+    async def fake_stream(room_id, qn=10000, cookies=None):
+        assert (room_id, qn) == (545068, 150)
+        return {"room_id": 545068, "headers": {"Referer": "https://live.bilibili.com/", "User-Agent": "UA"},
+                "streams": [{"format": "flv", "codec": "avc", "url": "https://h1/a.flv"}]}
+
+    monkeypatch.setattr(main_module, "get_live_room", fake_live_room)
+    monkeypatch.setattr(main_module, "get_live_stream", fake_stream)
+    plugin = make_plugin()
+    result = json.loads(await plugin.bilibili_get_live_stream(None, "https://live.bilibili.com/6", quality=150))
+    assert result["success"] and result["anchor"] == "a"
+    assert result["ffmpeg_input"] == "-referer https://live.bilibili.com/ -user_agent 'UA' -i '<url>'"
+    assert "note" not in result

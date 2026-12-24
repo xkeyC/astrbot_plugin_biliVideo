@@ -10,7 +10,7 @@ import time
 from typing import Dict, List, Optional
 
 from astrbot.api import logger
-from .bilibili_api import _strip_search_highlight, request_json
+from .bilibili_api import BILIBILI_API_HEADERS, _strip_search_highlight, request_json
 
 SEARCH_TYPE_URL = "https://api.bilibili.com/x/web-interface/wbi/search/type"
 
@@ -407,6 +407,81 @@ async def get_live_room(room_id: int, cookies: Optional[dict] = None) -> Dict:
         except Exception as e:
             logger.warning(f"获取主播信息失败: {e}")
     return result
+
+
+LIVE_PLAY_INFO_URL = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
+LIVE_QN_DESC = {10000: "原画", 800: "4K", 401: "蓝光(杜比)", 400: "蓝光", 250: "超清", 150: "高清", 80: "流畅"}
+# flv 最适合 ffmpeg 直接拉；HLS 作为备选（fmp4 只在没有 ts 时用）。签名地址每条约 750 字符，只给少量备选
+_LIVE_STREAM_KINDS = (("http_stream", "flv", "flv"), ("http_hls", "ts", "hls_ts"), ("http_hls", "fmp4", "hls_fmp4"))
+_LIVE_MAX_STREAMS = 2
+
+
+async def get_live_stream(room_id: int, qn: int = 10000, cookies: Optional[dict] = None) -> Dict:
+    """直播间拉流地址（flv / HLS），优先 avc 编码。未开播、被封禁或加密的直播间报错。"""
+    payload = await request_json(
+        LIVE_PLAY_INFO_URL,
+        {
+            "room_id": int(room_id),
+            "protocol": "0,1",
+            "format": "0,1,2",
+            "codec": "0,1",
+            "qn": int(qn),
+            "platform": "web",
+            "ptype": 8,
+            "dolby": 5,
+            "panorama": 1,
+        },
+        cookies=cookies,
+    )
+    data = payload.get("data") or {}
+    real_id = data.get("room_id") or room_id
+    if data.get("is_locked"):
+        raise RuntimeError(f"直播间 {real_id} 已被封禁")
+    if data.get("encrypted") and not data.get("pwd_verified"):
+        raise RuntimeError(f"直播间 {real_id} 是加密直播间，无法拉流")
+    status = int(data.get("live_status") or 0)
+    playurl = (data.get("playurl_info") or {}).get("playurl") or {}
+    if status != 1 or not playurl.get("stream"):
+        raise RuntimeError(f"直播间 {real_id} 当前{LIVE_STATUS.get(status, '未开播')}，没有可拉的直播流")
+
+    qn_desc = dict(LIVE_QN_DESC)
+    qn_desc.update({int(q["qn"]): q.get("desc") or "" for q in playurl.get("g_qn_desc") or [] if q.get("qn")})
+    formats = {}
+    for stream in playurl.get("stream") or []:
+        for fmt in stream.get("format") or []:
+            codecs = {c.get("codec_name"): c for c in fmt.get("codec") or []}
+            codec = codecs.get("avc") or next(iter(codecs.values()), None)
+            if codec and codec.get("url_info"):
+                formats[(stream.get("protocol_name"), fmt.get("format_name"))] = codec
+
+    streams, current, accept, expires = [], None, [], 0
+    for protocol, fmt_name, label in _LIVE_STREAM_KINDS:
+        codec = formats.get((protocol, fmt_name))
+        if not codec:
+            continue
+        if len(streams) >= _LIVE_MAX_STREAMS:
+            break
+        urls = [u["host"] + codec["base_url"] + u.get("extra", "") for u in codec["url_info"] if u.get("host")]
+        if not urls:
+            continue
+        item = {"format": label, "codec": codec.get("codec_name") or "", "url": urls[0]}
+        if not streams and len(urls) > 1:
+            item["backup_url"] = urls[1]
+        streams.append(item)
+        current = current or codec.get("current_qn")
+        accept = accept or codec.get("accept_qn") or []
+        match = re.search(r"(?:^|&)expires=(\d+)", codec["url_info"][0].get("extra", ""))
+        expires = expires or (int(match.group(1)) if match else 0)
+    if not streams:
+        raise RuntimeError(f"直播间 {real_id} 没有返回可用的直播流")
+    return {
+        "room_id": real_id,
+        "quality": {"qn": current, "desc": qn_desc.get(int(current or 0), "")},
+        "accept_quality": [{"qn": q, "desc": qn_desc.get(int(q), "")} for q in accept],
+        "expires_at": format_ts(expires),
+        "headers": {"Referer": "https://live.bilibili.com/", "User-Agent": BILIBILI_API_HEADERS["User-Agent"]},
+        "streams": streams,
+    }
 
 
 # ==================== 番剧 / 影视 ====================

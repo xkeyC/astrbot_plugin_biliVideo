@@ -36,6 +36,7 @@ from .services.bilibili_resources import (
     get_bangumi_season,
     get_bvid_by_aid,
     get_live_room,
+    get_live_stream,
     get_opus,
     get_user_card,
     get_user_live_room,
@@ -560,6 +561,59 @@ class BiliVideoPlugin(Star):
             )
         except Exception as e:
             logger.error(f"[BiliVideo/Tool] 获取直播间信息失败: {e}")
+            return self._tool_json({"success": False, "error": str(e)})
+
+    @llm_tool("bilibili_get_live_stream")
+    async def bilibili_get_live_stream(
+        self,
+        event: AstrMessageEvent,
+        room: str,
+        quality: int = 10000,
+    ) -> str:
+        """获取 B站直播间的实时拉流地址，用于"看直播"：拿到地址后在沙箱里用 ffmpeg 截帧、录片段或抽音频，再用已有的图片/语音理解能力分析内容。地址带签名、绑定本机出口且会过期，只在沙箱内拉流用，不要发给用户；过期或拉流失败时重新调用本工具。
+
+        Args:
+            room(string): 直播间号（支持短号）、直播间链接(live.bilibili.com/...)；也可传主播空间链接或 "UID:数字" 按主播查直播间。
+            quality(number): 可选。期望清晰度 qn：10000 原画(默认)、400 蓝光、250 超清、150 高清、80 流畅；实际以返回的 quality 为准，未登录时 B站通常最高给到超清。
+
+        Returns:
+            str: JSON 格式的直播间信息、拉流地址（flv 优先，HLS 备选）和 ffmpeg 用法示例。
+        """
+        if denied := self._tool_denied(event):
+            return denied
+        cookies = self.bili_cookies or None
+        try:
+            room_info = await get_live_room(
+                await self._resolve_tool_room_id(room), cookies=cookies
+            )
+            stream = await get_live_stream(
+                int(room_info["room_id"]), qn=int(quality or 10000), cookies=cookies
+            )
+            result = {
+                "success": True,
+                "room": {
+                    key: room_info.get(key)
+                    for key in ("room_id", "title", "area", "online", "live_time", "url")
+                },
+                "anchor": (room_info.get("anchor") or {}).get("name", ""),
+                **stream,
+                "ffmpeg_input": (
+                    f"-referer {stream['headers']['Referer']} "
+                    f"-user_agent '{stream['headers']['User-Agent']}' -i '<url>'"
+                ),
+                "usage": "把 <url> 换成 streams[0].url（失败时换 backup_url 或下一条）；flv 可 -c copy 存 .flv",
+                "ffmpeg_examples": {
+                    "frame": "ffmpeg <ffmpeg_input> -frames:v 1 -y frame.jpg",
+                    "frames_every_5s_for_30s": "ffmpeg <ffmpeg_input> -t 30 -vf fps=1/5 -y frame_%02d.jpg",
+                    "clip_30s": "ffmpeg <ffmpeg_input> -t 30 -c copy -y clip.flv",
+                    "audio_30s_16k_wav": "ffmpeg <ffmpeg_input> -t 30 -vn -ac 1 -ar 16000 -y audio.wav",
+                },
+            }
+            if not self.bili_cookies:
+                result["note"] = "B站未登录，清晰度通常被限制在超清；管理员可发送 /B站登录 扫码"
+            return self._tool_json(result)
+        except Exception as e:
+            logger.error(f"[BiliVideo/Tool] 获取直播流失败: {e}")
             return self._tool_json({"success": False, "error": str(e)})
 
     @llm_tool("bilibili_get_bangumi_info")

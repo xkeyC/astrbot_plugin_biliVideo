@@ -41,7 +41,7 @@
 | 🛡️ **群聊权限控制** | 支持黑名单 / 白名单模式 |
 | 📱 **小程序链接识别** | 群里分享B站小程序/短链自动推送视频信息 |
 | 🎙️ **字幕 / ASR 双通道** | 平台字幕优先；无字幕时用必剪公共接口或自部署的 local-multimodal-infra 转写（可跟随 AstrBot 的本地多模态服务设置） |
-| 🤖 **Agent 工具** | 向 AstrBot Agent 提供搜索、视频、用户、直播、番剧、专栏、音频、评论、发弹幕/评论等 B站工具 |
+| 🤖 **Agent 工具** | 向 AstrBot Agent 提供搜索、视频、用户、直播、番剧、专栏、音频、评论、直播拉流、发弹幕/评论等 B站工具 |
 
 ## 📦 安装
 
@@ -135,6 +135,7 @@ apt install -y ffmpeg
 | `bilibili_get_video_content` | 提取带时间戳的视频内容；`auto` 优先字幕，`subtitle` 只取字幕，`asr` 强制转写 |
 | `bilibili_get_user_info` | 用户资料：昵称、签名、等级、粉丝、投稿数、认证、直播间，可附带最新投稿；支持 UID、空间链接或昵称 |
 | `bilibili_get_live_room` | 直播间信息：标题、开播状态与时间、分区、人气、关注数、简介和主播资料；支持房间号（含短号）、直播间链接、`UID:数字` |
+| `bilibili_get_live_stream` | 直播间实时拉流地址（flv 优先、HLS 备选，优先 avc 编码）和 ffmpeg 用法，供 Agent 在沙箱里截帧、录片段、抽音频后用已有的图片/语音理解能力"看直播"；地址带签名、绑定出口 IP、约 1 小时过期，未登录时清晰度通常最高超清 |
 | `bilibili_get_bangumi_info` | 番剧/影视详情：简介、评分、播放数据、更新进度、声优与制作人员、分集列表（可翻页）、关联季度；支持 ss/ep/md 号或链接 |
 | `bilibili_get_article` | 专栏文章 / 图文动态的元信息与正文（图片以 `[图片]` 占位）；支持 cv 号、专栏链接、opus 和动态链接 |
 | `bilibili_get_music` | 音频（au 号）信息与带时间轴的歌词，并给出关联视频的 BV 号 |
@@ -381,6 +382,7 @@ Scan the QR code with the Bilibili mobile app.
 | `bilibili_get_video_content` | Extract timestamped subtitles or ASR output using `auto`, `subtitle`, or `asr` |
 | `bilibili_get_user_info` | User profile (name, bio, level, followers, uploads, verification, live room), optionally with latest uploads; accepts UID, space link, or nickname |
 | `bilibili_get_live_room` | Live room info (title, status, start time, area, popularity, followers, description, streamer); accepts room id (short ids too), room link, or `UID:<n>` |
+| `bilibili_get_live_stream` | Live stream URLs (flv first, HLS fallback, avc preferred) plus ffmpeg usage, so the agent can grab frames, clips, or audio in its sandbox and "watch" with its existing image/speech tools; URLs are signed, bound to the egress IP, and expire in about an hour |
 | `bilibili_get_bangumi_info` | Anime/movie/series details: synopsis, rating, stats, progress, cast and staff, paginated episode list, related seasons; accepts ss/ep/md ids or links |
 | `bilibili_get_article` | Article (cv) or image-text post (opus) metadata and body text |
 | `bilibili_get_music` | Audio track (au) info and timestamped lyrics, plus the linked video BV id |
