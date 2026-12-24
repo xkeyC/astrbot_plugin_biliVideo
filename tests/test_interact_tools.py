@@ -4,8 +4,8 @@ import pytest
 
 import astrbot_plugin_biliVideo.main as main_module
 from astrbot_plugin_biliVideo.main import BiliVideoPlugin
-from astrbot_plugin_biliVideo.services import bilibili_danmaku
-from astrbot_plugin_biliVideo.services.bilibili_danmaku import (
+from astrbot_plugin_biliVideo.services import bilibili_interact
+from astrbot_plugin_biliVideo.services.bilibili_interact import (
     parse_color,
     parse_progress,
 )
@@ -153,19 +153,78 @@ async def test_send_functions_post_csrf_and_detect_filter(monkeypatch):
         posts.append((url, data, referer))
         return next(replies)
 
-    monkeypatch.setattr(bilibili_danmaku, "post_form_json", fake_post)
-    video = await bilibili_danmaku.send_video_danmaku(
+    monkeypatch.setattr(bilibili_interact, "post_form_json", fake_post)
+    video = await bilibili_interact.send_video_danmaku(
         aid=1, bvid="BV1", cid=2, text="hi", progress_ms=500, cookies=LOGGED_IN
     )
     assert video["dmid"] == "99"
     url, data, referer = posts[0]
-    assert url == bilibili_danmaku.VIDEO_DANMAKU_URL
+    assert url == bilibili_interact.VIDEO_DANMAKU_URL
     assert (data["oid"], data["aid"], data["progress"], data["csrf"]) == (2, 1, 500, "csrf123")
     assert referer.endswith("/video/BV1")
 
-    await bilibili_danmaku.send_live_danmaku(room_id=5, text="hi", cookies=LOGGED_IN)
+    await bilibili_interact.send_live_danmaku(room_id=5, text="hi", cookies=LOGGED_IN)
     _, data, _ = posts[1]
     assert (data["roomid"], data["csrf"], data["csrf_token"]) == (5, "csrf123", "csrf123")
 
     with pytest.raises(RuntimeError, match="屏蔽词"):
-        await bilibili_danmaku.send_live_danmaku(room_id=5, text="bad", cookies=LOGGED_IN)
+        await bilibili_interact.send_live_danmaku(room_id=5, text="bad", cookies=LOGGED_IN)
+
+
+@pytest.mark.asyncio
+async def test_comment_tool_routes_target_and_reply(monkeypatch):
+    sent = []
+
+    async def fake_video_info(bvid, cookies=None):
+        return VIDEO
+
+    async def fake_send(**kwargs):
+        sent.append(kwargs)
+        return {"rpid": "555", "toast": "发送成功"}
+
+    monkeypatch.setattr(main_module, "get_video_info", fake_video_info)
+    monkeypatch.setattr(main_module, "send_comment", fake_send)
+    plugin = make_plugin()
+
+    result = json.loads(await plugin.bilibili_send_comment(None, "BV1yW4y1j7Ft", " 第一行\n第二行 "))
+    assert result["success"] and result["rpid"] == "555"
+    assert sent[-1] == {
+        "oid": 170001,
+        "comment_type": 1,
+        "text": "第一行\n第二行",
+        "root": 0,
+        "parent": 0,
+        "cookies": LOGGED_IN,
+    }
+
+    await plugin.bilibili_send_comment(None, "cv123", "回复", root="10", parent="11")
+    assert (sent[-1]["oid"], sent[-1]["comment_type"], sent[-1]["root"], sent[-1]["parent"]) == (123, 12, 10, 11)
+
+    for case in (dict(text=""), dict(text="hi", root="abc")):
+        bad = json.loads(await plugin.bilibili_send_comment(None, "BV1yW4y1j7Ft", **case))
+        assert bad["success"] is False
+    assert len(sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_send_comment_signs_and_sets_reply_fields(monkeypatch):
+    calls = []
+
+    async def fake_post(url, data, cookies=None, referer="", params=None, wbi=False):
+        calls.append((url, data, params, wbi))
+        return {"code": 0, "data": {"rpid_str": "777", "success_toast": "发送成功"}}
+
+    monkeypatch.setattr(bilibili_interact, "post_form_json", fake_post)
+    result = await bilibili_interact.send_comment(
+        oid=1, comment_type=1, text="hi", root=10, cookies=LOGGED_IN
+    )
+    assert result == {"rpid": "777", "toast": "发送成功"}
+    url, data, params, wbi = calls[0]
+    assert url == bilibili_interact.COMMENT_ADD_URL and wbi
+    assert (data["root"], data["parent"], data["csrf"]) == (10, 10, "csrf123")
+    assert "dm_img_list" in params
+
+    await bilibili_interact.send_comment(oid=1, comment_type=1, text="hi", cookies=LOGGED_IN)
+    assert "root" not in calls[1][1]
+    with pytest.raises(ValueError):
+        await bilibili_interact.send_comment(oid=1, comment_type=1, text="hi", parent=3, cookies=LOGGED_IN)

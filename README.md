@@ -41,7 +41,7 @@
 | 🛡️ **群聊权限控制** | 支持黑名单 / 白名单模式 |
 | 📱 **小程序链接识别** | 群里分享B站小程序/短链自动推送视频信息 |
 | 🎙️ **字幕 / ASR 双通道** | 平台字幕优先；无字幕时用必剪公共接口或自部署的 local-multimodal-infra 转写（可跟随 AstrBot 的本地多模态服务设置） |
-| 🤖 **Agent 工具** | 向 AstrBot Agent 提供搜索、视频、用户、直播、番剧、专栏、音频、评论、发弹幕等 B站工具 |
+| 🤖 **Agent 工具** | 向 AstrBot Agent 提供搜索、视频、用户、直播、番剧、专栏、音频、评论、发弹幕/评论等 B站工具 |
 
 ## 📦 安装
 
@@ -141,10 +141,11 @@ apt install -y ffmpeg
 | `bilibili_get_comments` | 统一的评论区工具：视频、番剧分集、专栏、图文动态、音频均可，支持热门/最新排序和翻页 |
 | `bilibili_send_video_danmaku` | 用登录账号向视频（含番剧分集）发弹幕：可指定时间点（秒或 mm:ss）、分P（默认取链接 `?p=`）、滚动/顶部/底部和颜色，最多 100 字 |
 | `bilibili_send_live_danmaku` | 用登录账号向直播间发弹幕；支持房间号（含短号）、直播间链接、`UID:数字`，长度上限由账号等级决定 |
+| `bilibili_send_comment` | 用登录账号发评论或回复：视频、番剧分集、专栏、图文动态、音频均可；`root` 填主楼 rpid 回复主楼，再加 `parent` 回复楼中楼 |
 
 视频详情、内容和评论工具都接受 BV/av 号、视频链接、番剧分集 ep 号/链接和 b23.tv 短链，番剧与影视分集的字幕/转写同样通过 `bilibili_get_video_content` 获取（大会员专享分集需要登录账号有对应权益，否则只能拿到试看片段）。内容工具默认最多返回 20000 字符，Agent 可通过 `max_chars` 在 1000-50000 之间调整。所有工具与总结命令共用访问控制和 B站登录 Cookie；专栏正文、UP主投稿列表等接口未登录时容易被 B站风控拦截，建议先 `/B站登录`。
 
-> **⚠️ 发弹幕工具**：弹幕以登录的 B站账号公开发出、无法撤回，需要扫码登录（Cookie 含 `bili_jct`）。插件只做群聊访问控制，建议在 AstrBot WebUI → 插件 → 组件中把 `bilibili_send_video_danmaku`、`bilibili_send_live_danmaku` 的权限设为仅管理员。
+> **⚠️ 发弹幕/评论工具**：内容以登录的 B站账号公开发出，需要扫码登录（Cookie 含 `bili_jct`）。插件只做群聊访问控制，建议在 AstrBot WebUI → 插件 → 组件中把 `bilibili_send_video_danmaku`、`bilibili_send_live_danmaku`、`bilibili_send_comment` 的权限设为仅管理员。
 
 当消息通过 `@机器人` 或唤醒关键词触发 LLM，同时又包含 BV 号或 B站链接时，插件会旁路发送视频状态，并继续保留原消息的 AI 对话；开启自动总结时，总结也会在后台并行生成。
 
@@ -386,10 +387,11 @@ Scan the QR code with the Bilibili mobile app.
 | `bilibili_get_comments` | Comments for videos, bangumi episodes, articles, posts, and audio tracks (hot/latest, paginated) |
 | `bilibili_send_video_danmaku` | Send a danmaku to a video (bangumi episodes too) from the logged-in account: time point (seconds or mm:ss), page (defaults to the link's `?p=`), scroll/top/bottom, color; up to 100 chars |
 | `bilibili_send_live_danmaku` | Send a danmaku to a live room from the logged-in account; accepts room id (short ids too), room link, or `UID:<n>` |
+| `bilibili_send_comment` | Post a comment or reply from the logged-in account on videos, bangumi episodes, articles, posts, and audio tracks; `root` = top-level rpid to reply to it, plus `parent` to reply inside a thread |
 
 Video tools also accept av ids and bangumi episode (ep) ids/links, so episode subtitles/ASR go through `bilibili_get_video_content`. Article bodies and upload lists are often blocked by Bilibili risk control for guests; log in with `/B站登录` first.
 
-> **⚠️ Danmaku tools** post publicly from the logged-in account and cannot be undone; they need a QR login (cookies with `bili_jct`). The plugin only applies group access control, so set both send tools to admin-only in AstrBot WebUI → Extensions → Components.
+> **⚠️ Danmaku and comment tools** post publicly from the logged-in account; they need a QR login (cookies with `bili_jct`). The plugin only applies group access control, so set the three send tools to admin-only in AstrBot WebUI → Extensions → Components.
 
 If an `@bot` mention or wake keyword and a Bilibili link occur in the same message, video status is sent as a side response while the normal AI conversation continues.
 

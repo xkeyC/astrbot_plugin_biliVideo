@@ -1,9 +1,12 @@
 """
-发送 B站弹幕：视频（含番剧分集）与直播间。需要扫码登录后的 SESSDATA + bili_jct。
+以登录账号在 B站发言：视频（含番剧分集）弹幕、直播间弹幕、评论区评论/回复。
+需要扫码登录后的 SESSDATA + bili_jct。
 
-接口参考 bilibili-api-python（video.send_danmaku / live.send_danmaku）。
+接口参考 bilibili-api-python（video.send_danmaku / live.send_danmaku / comment.send_comment）。
 """
 
+import json
+import random
 import re
 import time
 from typing import Dict, Optional
@@ -12,6 +15,7 @@ from .bilibili_api import post_form_json
 
 VIDEO_DANMAKU_URL = "https://api.bilibili.com/x/v2/dm/post"
 LIVE_DANMAKU_URL = "https://api.live.bilibili.com/msg/send"
+COMMENT_ADD_URL = "https://api.bilibili.com/x/v2/reply/add"
 
 DANMAKU_MODES = {"scroll": 1, "bottom": 4, "top": 5}
 VIDEO_DANMAKU_MAX_CHARS = 100
@@ -22,7 +26,7 @@ def require_login(cookies: Optional[dict]) -> str:
     """返回 csrf（bili_jct）；未登录时报错。"""
     cookies = cookies or {}
     if not cookies.get("SESSDATA") or not cookies.get("bili_jct"):
-        raise RuntimeError("发送弹幕需要登录 B站，管理员可发送 /B站登录 扫码")
+        raise RuntimeError("发送弹幕/评论需要登录 B站，管理员可发送 /B站登录 扫码")
     return cookies["bili_jct"]
 
 
@@ -142,3 +146,58 @@ async def send_live_danmaku(
     if message in ("f", "k"):
         raise RuntimeError("弹幕被 B站屏蔽词拦截，没有发出")
     return {"message": message}
+
+
+def _dm_params() -> dict:
+    """网页端鼠标轨迹风控参数（空轨迹），评论接口要求随 WBI 签名一起带上。"""
+    letters = "ABCDEFGHIJK"
+    return {
+        "dm_img_list": "[]",
+        "dm_img_str": "".join(random.sample(letters, 2)),
+        "dm_cover_img_str": "".join(random.sample(letters, 2)),
+        "dm_img_inter": '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}',
+        "web_location": 1550101,  # bilibili-api 对 WBI 接口的默认值
+    }
+
+
+async def send_comment(
+    *,
+    oid: int,
+    comment_type: int,
+    text: str,
+    root: int = 0,
+    parent: int = 0,
+    cookies: Optional[dict] = None,
+    referer: str = "https://www.bilibili.com",
+) -> Dict:
+    """发表评论；root 为主楼 rpid 时回复该楼，parent 为楼中楼 rpid 时回复那条楼中楼。"""
+    csrf = require_login(cookies)
+    if parent and not root:
+        raise ValueError("回复楼中楼时需要同时提供主楼 root")
+    data = {
+        "oid": int(oid),
+        "type": int(comment_type),
+        "message": text,
+        "plat": 1,
+        "statistics": json.dumps({"appId": 100, "platform": 5}, separators=(",", ":")),
+        "gaia_source": "main_web",
+        "csrf": csrf,
+    }
+    if root:
+        data["root"] = int(root)
+        data["parent"] = int(parent or root)
+    payload = await post_form_json(
+        COMMENT_ADD_URL,
+        data,
+        cookies=cookies,
+        referer=referer,
+        params=_dm_params(),
+        wbi=True,
+    )
+    result = payload.get("data") or {}
+    if result.get("need_captcha"):
+        raise RuntimeError("B站要求验证码，评论没有发出")
+    return {
+        "rpid": str(result.get("rpid_str") or result.get("rpid") or ""),
+        "toast": result.get("success_toast") or "",
+    }

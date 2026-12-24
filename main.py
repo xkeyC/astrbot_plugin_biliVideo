@@ -41,13 +41,14 @@ from .services.bilibili_resources import (
     get_user_live_room,
     search_by_type,
 )
-from .services.bilibili_danmaku import (
+from .services.bilibili_interact import (
     VIDEO_DANMAKU_MAX_CHARS,
     clean_text as clean_danmaku_text,
     parse_color as parse_danmaku_color,
     parse_mode as parse_danmaku_mode,
     parse_progress as parse_danmaku_progress,
     require_login as require_danmaku_login,
+    send_comment,
     send_live_danmaku,
     send_video_danmaku,
 )
@@ -232,6 +233,31 @@ class BiliVideoPlugin(Star):
                 raise RuntimeError(f"分集 ep{episode.get('ep_id')} 没有对应的视频")
             return episode["bvid"]
         raise ValueError("请提供有效的 B站 BV/av 号、视频链接、番剧分集 ep 链接或 b23.tv 短链")
+
+    async def _resolve_comment_target(self, target: str) -> tuple:
+        """评论区目标 → (kind, id, oid, comment_type)。"""
+        cookies = self.bili_cookies or None
+        kind, value = await self._resolve_tool_target(target) or (None, None)
+        if kind == "video_aid":
+            oid, comment_type = int(value), 1
+        elif kind in ("video", "episode", "season"):
+            bvid = await self._resolve_tool_bvid(target)
+            info = await get_video_info(bvid, cookies=cookies)
+            if not info:
+                raise RuntimeError(f"未找到视频 {bvid}")
+            oid, comment_type = int(info["aid"]), 1
+        elif kind == "article":
+            oid, comment_type = int(value), 12
+        elif kind == "audio":
+            oid, comment_type = int(value), 14
+        elif kind == "opus":
+            opus = await get_opus(value, cookies=cookies)
+            if not opus["comment_type"] or not opus["comment_oid"]:
+                raise RuntimeError("该动态没有评论区")
+            oid, comment_type = int(opus["comment_oid"]), opus["comment_type"]
+        else:
+            raise ValueError("请提供视频、番剧分集、专栏、动态或音频的 ID/链接")
+        return kind, value, oid, comment_type
 
     async def _resolve_tool_room_id(self, room: str) -> int:
         """直播间号/短号、直播间链接、主播空间链接或 UID:数字 → 直播间号（可能是短号）。"""
@@ -667,26 +693,7 @@ class BiliVideoPlugin(Star):
             return denied
         cookies = self.bili_cookies or None
         try:
-            kind, value = await self._resolve_tool_target(target) or (None, None)
-            if kind == "video_aid":
-                oid, comment_type = int(value), 1
-            elif kind in ("video", "episode", "season"):
-                bvid = await self._resolve_tool_bvid(target)
-                info = await get_video_info(bvid, cookies=cookies)
-                if not info:
-                    raise RuntimeError(f"未找到视频 {bvid}")
-                oid, comment_type = int(info["aid"]), 1
-            elif kind == "article":
-                oid, comment_type = int(value), 12
-            elif kind == "audio":
-                oid, comment_type = int(value), 14
-            elif kind == "opus":
-                opus = await get_opus(value, cookies=cookies)
-                if not opus["comment_type"] or not opus["comment_oid"]:
-                    raise RuntimeError("该动态没有评论区")
-                oid, comment_type = int(opus["comment_oid"]), opus["comment_type"]
-            else:
-                raise ValueError("请提供视频、番剧分集、专栏、动态或音频的 ID/链接")
+            kind, value, oid, comment_type = await self._resolve_comment_target(target)
             comments = await get_comments(
                 oid,
                 comment_type,
@@ -822,6 +829,63 @@ class BiliVideoPlugin(Star):
             )
         except Exception as e:
             logger.error(f"[BiliVideo/Tool] 发送直播弹幕失败: {e}")
+            return self._tool_json({"success": False, "error": str(e)})
+
+    @llm_tool("bilibili_send_comment")
+    async def bilibili_send_comment(
+        self,
+        event: AstrMessageEvent,
+        target: str,
+        text: str,
+        root: str = "",
+        parent: str = "",
+    ) -> str:
+        """用已登录的 B站账号在评论区发表评论或回复：视频、番剧/影视分集、专栏、图文动态、音频均可。评论公开可见，只在用户明确要求发评论/回复时调用，内容按用户要求填写。
+
+        Args:
+            target(string): BV/av 号、视频链接、分集 ep 号/链接、专栏 cv 号/链接、opus/动态链接、音频 au 号/链接或 b23.tv 短链。
+            text(string): 评论内容，可以换行。
+            root(string): 可选。回复某条主楼评论时填它的 rpid（来自 bilibili_get_comments）；留空则直接在评论区发主楼评论。
+            parent(string): 可选。回复楼中楼时填那条楼中楼的 rpid，同时 root 填它所在主楼的 rpid。
+
+        Returns:
+            str: JSON 格式的发送结果，含新评论的 rpid。
+        """
+        if denied := self._tool_denied(event):
+            return denied
+        cookies = self.bili_cookies or None
+        try:
+            require_danmaku_login(cookies)
+            content = (text or "").strip()
+            if not content:
+                raise ValueError("评论内容不能为空")
+            root_id, parent_id = (str(v or "").strip() for v in (root, parent))
+            if not all(v.isdigit() for v in (root_id, parent_id) if v):
+                raise ValueError("root / parent 应为评论 rpid 数字")
+            kind, value, oid, comment_type = await self._resolve_comment_target(target)
+            result = await send_comment(
+                oid=oid,
+                comment_type=comment_type,
+                text=content,
+                root=int(root_id or 0),
+                parent=int(parent_id or 0),
+                cookies=cookies,
+            )
+            logger.info(
+                f"[BiliVideo/Tool] 已在 {kind}:{value} 评论区发送评论 rpid={result['rpid']}: {content[:50]}"
+            )
+            return self._tool_json(
+                {
+                    "success": True,
+                    "target": {"kind": kind, "id": value, "oid": oid, "comment_type": comment_type},
+                    "root": root_id,
+                    "parent": parent_id or root_id,
+                    "text": content,
+                    **result,
+                }
+            )
+        except Exception as e:
+            logger.error(f"[BiliVideo/Tool] 发送评论失败: {e}")
             return self._tool_json({"success": False, "error": str(e)})
 
     def _load_push_targets_from_config(self):

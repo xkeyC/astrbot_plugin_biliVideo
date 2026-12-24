@@ -69,15 +69,20 @@ async def post_form_json(
     data: dict,
     cookies: Optional[dict] = None,
     referer: str = "",
+    params: Optional[dict] = None,
+    wbi: bool = False,
 ) -> dict:
-    """POST 表单到 B站接口并校验 code，返回完整响应体。"""
+    """POST 表单到 B站接口并校验 code，返回完整响应体；wbi=True 时对 query 签名。"""
+    params = dict(params or {})
+    if wbi:
+        params = await sign_wbi_params(params, cookies=cookies)
     headers = _build_headers(cookies)
     if referer:
         headers["Referer"] = referer
         headers["Origin"] = re.match(r"https?://[^/]+", referer).group(0)
     try:
         async with aiohttp.ClientSession(timeout=REQUEST_TIMEOUT) as session:
-            async with session.post(url, data=data, headers=headers) as resp:
+            async with session.post(url, params=params or None, data=data, headers=headers) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"HTTP {resp.status}")
                 payload = await resp.json(content_type=None)
