@@ -64,6 +64,33 @@ async def request_json(
     return payload
 
 
+async def post_form_json(
+    url: str,
+    data: dict,
+    cookies: Optional[dict] = None,
+    referer: str = "",
+) -> dict:
+    """POST 表单到 B站接口并校验 code，返回完整响应体。"""
+    headers = _build_headers(cookies)
+    if referer:
+        headers["Referer"] = referer
+        headers["Origin"] = re.match(r"https?://[^/]+", referer).group(0)
+    try:
+        async with aiohttp.ClientSession(timeout=REQUEST_TIMEOUT) as session:
+            async with session.post(url, data=data, headers=headers) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+                payload = await resp.json(content_type=None)
+    except asyncio.TimeoutError as e:
+        raise RuntimeError(f"请求 B站接口超时: {url}") from e
+    except aiohttp.ClientError as e:
+        raise RuntimeError(f"请求 B站接口失败: {e or type(e).__name__}") from e
+    code = payload.get("code")
+    if code not in (0, "0"):
+        raise BiliApiError(code, payload.get("message") or payload.get("msg") or "")
+    return payload
+
+
 def _build_headers(cookies: Optional[dict] = None) -> dict:
     """构建带 Cookie 的请求头"""
     headers = dict(BILIBILI_API_HEADERS)

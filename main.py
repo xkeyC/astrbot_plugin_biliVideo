@@ -41,6 +41,16 @@ from .services.bilibili_resources import (
     get_user_live_room,
     search_by_type,
 )
+from .services.bilibili_danmaku import (
+    VIDEO_DANMAKU_MAX_CHARS,
+    clean_text as clean_danmaku_text,
+    parse_color as parse_danmaku_color,
+    parse_mode as parse_danmaku_mode,
+    parse_progress as parse_danmaku_progress,
+    require_login as require_danmaku_login,
+    send_live_danmaku,
+    send_video_danmaku,
+)
 from .services.bilibili_login import BilibiliLogin
 from .services.note_service import NoteService
 from .utils.url_parser import (
@@ -222,6 +232,25 @@ class BiliVideoPlugin(Star):
                 raise RuntimeError(f"分集 ep{episode.get('ep_id')} 没有对应的视频")
             return episode["bvid"]
         raise ValueError("请提供有效的 B站 BV/av 号、视频链接、番剧分集 ep 链接或 b23.tv 短链")
+
+    async def _resolve_tool_room_id(self, room: str) -> int:
+        """直播间号/短号、直播间链接、主播空间链接或 UID:数字 → 直播间号（可能是短号）。"""
+        value = (room or "").strip()
+        uid_match = re.fullmatch(r"(?i)uid[:：]?\s*(\d+)", value)
+        target = None
+        if not value.isdigit() and not uid_match:
+            target = await self._resolve_tool_target(value)
+        if value.isdigit():
+            return int(value)
+        if target and target[0] == "live":
+            return int(target[1])
+        if uid_match or (target and target[0] == "user"):
+            mid = uid_match.group(1) if uid_match else target[1]
+            user_room = await get_user_live_room(mid, cookies=self.bili_cookies or None)
+            if not user_room:
+                raise RuntimeError(f"用户 {mid} 没有开通直播间")
+            return int(user_room["room_id"])
+        raise ValueError("请提供直播间号、直播间链接、主播空间链接或 UID:数字")
 
     async def _resolve_tool_mid(self, user: str) -> str:
         """UID、空间链接、UID:xxx 或昵称 → UID。"""
@@ -499,23 +528,7 @@ class BiliVideoPlugin(Star):
             return denied
         cookies = self.bili_cookies or None
         try:
-            value = (room or "").strip()
-            uid_match = re.fullmatch(r"(?i)uid[:：]?\s*(\d+)", value)
-            target = None
-            if not value.isdigit() and not uid_match:
-                target = await self._resolve_tool_target(value)
-            if value.isdigit():
-                room_id = int(value)
-            elif target and target[0] == "live":
-                room_id = int(target[1])
-            elif uid_match or (target and target[0] == "user"):
-                mid = uid_match.group(1) if uid_match else target[1]
-                user_room = await get_user_live_room(mid, cookies=cookies)
-                if not user_room:
-                    raise RuntimeError(f"用户 {mid} 没有开通直播间")
-                room_id = int(user_room["room_id"])
-            else:
-                raise ValueError("请提供直播间号、直播间链接、主播空间链接或 UID:数字")
+            room_id = await self._resolve_tool_room_id(room)
             return self._tool_json(
                 {"success": True, "live_room": await get_live_room(room_id, cookies=cookies)}
             )
@@ -691,6 +704,124 @@ class BiliVideoPlugin(Star):
             )
         except Exception as e:
             logger.error(f"[BiliVideo/Tool] 获取评论失败: {e}")
+            return self._tool_json({"success": False, "error": str(e)})
+
+    @llm_tool("bilibili_send_video_danmaku")
+    async def bilibili_send_video_danmaku(
+        self,
+        event: AstrMessageEvent,
+        video: str,
+        text: str,
+        time: str = "0",
+        page: int = 0,
+        mode: str = "scroll",
+        color: str = "",
+    ) -> str:
+        """用已登录的 B站账号向视频（含番剧/影视分集）发送一条弹幕。弹幕公开可见且无法撤回，只在用户明确要求发弹幕时调用，内容按用户要求填写。
+
+        Args:
+            video(string): BV/av 号、完整视频链接、番剧分集 ep 号/链接或 b23.tv 短链。
+            text(string): 弹幕内容，最多 100 字，换行会被替换为空格。
+            time(string): 可选。弹幕出现的视频时间点：秒数（如 "90"）或 mm:ss / hh:mm:ss，默认 0。
+            page(number): 可选。多 P 视频的分 P 序号，从 1 开始；默认取链接里的 ?p= 参数，没有则为第 1 P。
+            mode(string): 可选。scroll(滚动，默认)、top(顶部)、bottom(底部)；顶部/底部需要账号等级足够。
+            color(string): 可选。6 位十六进制颜色如 FE0302，默认白色；彩色弹幕需要账号等级足够。
+
+        Returns:
+            str: JSON 格式的发送结果，含弹幕 ID。
+        """
+        if denied := self._tool_denied(event):
+            return denied
+        cookies = self.bili_cookies or None
+        try:
+            require_danmaku_login(cookies)
+            content = clean_danmaku_text(text, VIDEO_DANMAKU_MAX_CHARS)
+            mode_value = parse_danmaku_mode(mode)
+            color_value = parse_danmaku_color(color)
+            seconds = parse_danmaku_progress(time)
+            bvid = await self._resolve_tool_bvid(video)
+            info = await get_video_info(bvid, cookies=cookies)
+            if not info:
+                raise RuntimeError(f"未找到视频 {bvid}")
+            pages = info.get("pages") or []
+            if not page:
+                url_page = re.search(r"[?&]p=(\d+)", video or "")
+                page = int(url_page.group(1)) if url_page else 1
+            page = int(page)
+            if not 1 <= page <= len(pages):
+                raise ValueError(f"视频共 {len(pages)} P，page 应在 1-{len(pages)} 之间")
+            part = pages[page - 1]
+            duration = int(part.get("duration") or 0)
+            if duration and seconds > duration:
+                raise ValueError(f"time 超出该 P 时长 {duration} 秒")
+            result = await send_video_danmaku(
+                aid=int(info["aid"]),
+                bvid=bvid,
+                cid=int(part["cid"]),
+                text=content,
+                progress_ms=int(seconds * 1000),
+                mode=mode_value,
+                color=color_value,
+                cookies=cookies,
+            )
+            logger.info(f"[BiliVideo/Tool] 已向 {bvid} P{page} 发送弹幕: {content}")
+            return self._tool_json(
+                {
+                    "success": True,
+                    "bvid": bvid,
+                    "title": info.get("title", ""),
+                    "page": page,
+                    "time_sec": seconds,
+                    "text": content,
+                    **result,
+                    "url": f"https://www.bilibili.com/video/{bvid}?p={page}&t={int(seconds)}",
+                }
+            )
+        except Exception as e:
+            logger.error(f"[BiliVideo/Tool] 发送视频弹幕失败: {e}")
+            return self._tool_json({"success": False, "error": str(e)})
+
+    @llm_tool("bilibili_send_live_danmaku")
+    async def bilibili_send_live_danmaku(
+        self,
+        event: AstrMessageEvent,
+        room: str,
+        text: str,
+    ) -> str:
+        """用已登录的 B站账号向直播间发送一条弹幕。弹幕公开可见且无法撤回，只在用户明确要求发弹幕时调用，内容按用户要求填写。
+
+        Args:
+            room(string): 直播间号（支持短号）、直播间链接(live.bilibili.com/...)；也可传主播空间链接或 "UID:数字" 按主播查直播间。
+            text(string): 弹幕内容，换行会被替换为空格；长度上限由账号等级决定（通常 20-40 字），超出时 B站会拒绝。
+
+        Returns:
+            str: JSON 格式的发送结果。
+        """
+        if denied := self._tool_denied(event):
+            return denied
+        cookies = self.bili_cookies or None
+        try:
+            require_danmaku_login(cookies)
+            content = clean_danmaku_text(text)
+            room_info = await get_live_room(
+                await self._resolve_tool_room_id(room), cookies=cookies
+            )
+            room_id = int(room_info["room_id"])
+            await send_live_danmaku(room_id=room_id, text=content, cookies=cookies)
+            logger.info(f"[BiliVideo/Tool] 已向直播间 {room_id} 发送弹幕: {content}")
+            return self._tool_json(
+                {
+                    "success": True,
+                    "room_id": room_id,
+                    "title": room_info.get("title", ""),
+                    "anchor": (room_info.get("anchor") or {}).get("name", ""),
+                    "live_status": room_info.get("live_status", ""),
+                    "text": content,
+                    "url": room_info.get("url", ""),
+                }
+            )
+        except Exception as e:
+            logger.error(f"[BiliVideo/Tool] 发送直播弹幕失败: {e}")
             return self._tool_json({"success": False, "error": str(e)})
 
     def _load_push_targets_from_config(self):
