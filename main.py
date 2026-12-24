@@ -42,6 +42,15 @@ from .services.bilibili_resources import (
     get_user_live_room,
     search_by_type,
 )
+from .services.bilibili_danmaku import (
+    LIVE_MAX_SECONDS,
+    format_video_danmaku,
+    get_live_history,
+    get_video_danmaku,
+    listen_live_danmaku,
+    peak_minutes,
+    sample_evenly,
+)
 from .services.bilibili_interact import (
     VIDEO_DANMAKU_MAX_CHARS,
     clean_text as clean_danmaku_text,
@@ -259,6 +268,18 @@ class BiliVideoPlugin(Star):
         else:
             raise ValueError("请提供视频、番剧分集、专栏、动态或音频的 ID/链接")
         return kind, value, oid, comment_type
+
+    @staticmethod
+    def _pick_video_page(video: str, info: dict, page: int = 0) -> tuple:
+        """分 P 序号（从 1 开始，0 表示取链接里的 ?p=，没有则第 1 P）→ (序号, 分 P 信息)。"""
+        pages = info.get("pages") or []
+        if not page:
+            url_page = re.search(r"[?&]p=(\d+)", video or "")
+            page = int(url_page.group(1)) if url_page else 1
+        page = int(page)
+        if not 1 <= page <= len(pages):
+            raise ValueError(f"视频共 {len(pages)} P，page 应在 1-{len(pages)} 之间")
+        return page, pages[page - 1]
 
     async def _resolve_tool_room_id(self, room: str) -> int:
         """直播间号/短号、直播间链接、主播空间链接或 UID:数字 → 直播间号（可能是短号）。"""
@@ -767,6 +788,130 @@ class BiliVideoPlugin(Star):
             logger.error(f"[BiliVideo/Tool] 获取评论失败: {e}")
             return self._tool_json({"success": False, "error": str(e)})
 
+    @llm_tool("bilibili_get_video_danmaku")
+    async def bilibili_get_video_danmaku(
+        self,
+        event: AstrMessageEvent,
+        video: str,
+        page: int = 0,
+        start: str = "",
+        end: str = "",
+        keyword: str = "",
+        limit: int = 200,
+    ) -> str:
+        """读取 B站视频（含番剧/影视分集）的弹幕，按视频时间排序，附弹幕最密集的高能时段。适合了解观众实时反应、找名场面、看某段剧情时大家在说什么。
+
+        Args:
+            video(string): BV/av 号、完整视频链接、番剧分集 ep 号/链接或 b23.tv 短链。
+            page(number): 可选。多 P 视频的分 P 序号，从 1 开始；默认取链接里的 ?p= 参数，没有则为第 1 P。
+            start(string): 可选。起始时间点：秒数或 mm:ss / hh:mm:ss，默认从头。
+            end(string): 可选。结束时间点，格式同 start，默认到结尾；一次最多读 2 小时。
+            keyword(string): 可选。只返回包含该关键词的弹幕（不区分大小写）。
+            limit(number): 可选。最多返回条数，范围 1-1000，默认 200；超出时按时间均匀抽样，高能时段仍按全部弹幕统计。
+
+        Returns:
+            str: JSON 格式的弹幕列表（"[mm:ss] 内容"，顶部/底部弹幕带标记）和统计。
+        """
+        if denied := self._tool_denied(event):
+            return denied
+        cookies = self.bili_cookies or None
+        try:
+            limit = min(1000, max(1, int(limit)))
+            begin = parse_danmaku_progress(start)
+            stop = parse_danmaku_progress(end)
+            if stop and stop <= begin:
+                raise ValueError("end 需要晚于 start")
+            bvid = await self._resolve_tool_bvid(video)
+            info = await get_video_info(bvid, cookies=cookies)
+            if not info:
+                raise RuntimeError(f"未找到视频 {bvid}")
+            page, part = self._pick_video_page(video, info, page)
+            duration = int(part.get("duration") or 0)
+            if duration and begin >= duration:
+                raise ValueError(f"start 超出该 P 时长 {duration} 秒")
+            result = await get_video_danmaku(
+                int(part["cid"]), duration, begin, stop, cookies=cookies
+            )
+            items = result["items"]
+            if keyword.strip():
+                needle = keyword.strip().lower()
+                items = [item for item in items if needle in item["text"].lower()]
+            picked = sample_evenly(items, limit)
+            payload = {
+                "success": True,
+                "bvid": bvid,
+                "title": info.get("title", ""),
+                "page": page,
+                "duration": duration,
+                "range": [begin, result["truncated_at"] or stop or duration],
+                "matched": len(items),
+                "returned": len(picked),
+                "sampled": len(picked) < len(items),
+                "peaks": peak_minutes([item["t"] for item in items]),
+                "danmaku": [format_video_danmaku(item) for item in picked],
+            }
+            if result["source"] == "xml_sample":
+                payload["note"] = "分段弹幕接口不可用，已退回 XML 接口（B站只给最多几千条抽样）"
+            if result["truncated_at"]:
+                payload["truncated"] = f"一次最多读 2 小时，只读到 {result['truncated_at']} 秒；用 start 继续读后面"
+            return self._tool_json(payload)
+        except Exception as e:
+            logger.error(f"[BiliVideo/Tool] 读取视频弹幕失败: {e}")
+            return self._tool_json({"success": False, "error": str(e)})
+
+    @llm_tool("bilibili_get_live_danmaku")
+    async def bilibili_get_live_danmaku(
+        self,
+        event: AstrMessageEvent,
+        room: str,
+        seconds: int = 15,
+        limit: int = 100,
+    ) -> str:
+        """读取 B站直播间的弹幕：先给最近的历史弹幕，再实时监听一段时间，收集弹幕和醒目留言(SC)、礼物数。配合 bilibili_get_live_stream 截帧/抽音频，可以了解直播内容和观众反应。监听期间工具会阻塞对应秒数。
+
+        Args:
+            room(string): 直播间号（支持短号）、直播间链接(live.bilibili.com/...)；也可传主播空间链接或 "UID:数字" 按主播查直播间。
+            seconds(number): 可选。实时监听秒数，范围 0-60，默认 15；0 表示只取历史弹幕。未开播时不监听。
+            limit(number): 可选。实时弹幕最多返回条数，范围 1-500，默认 100（超出只计数）。
+
+        Returns:
+            str: JSON 格式的历史弹幕、实时弹幕（"[时:分:秒] 昵称: 内容"）、醒目留言和统计。
+        """
+        if denied := self._tool_denied(event):
+            return denied
+        cookies = self.bili_cookies or None
+        try:
+            seconds = min(LIVE_MAX_SECONDS, max(0, int(seconds)))
+            limit = min(500, max(1, int(limit)))
+            room_info = await get_live_room(
+                await self._resolve_tool_room_id(room), cookies=cookies
+            )
+            room_id = int(room_info["room_id"])
+            result = {
+                "success": True,
+                "room_id": room_id,
+                "title": room_info.get("title", ""),
+                "anchor": (room_info.get("anchor") or {}).get("name", ""),
+                "live_status": room_info.get("live_status", ""),
+            }
+            try:
+                result["history"] = await get_live_history(room_id, cookies=cookies)
+            except Exception as e:
+                result["history_error"] = str(e)
+            if seconds and room_info.get("live_status") == "直播中":
+                live = await listen_live_danmaku(room_id, seconds, limit, cookies=cookies)
+                masked = live.pop("names_masked", False)
+                result["listened_seconds"] = seconds
+                result.update(live)
+                if masked:
+                    result["note"] = "B站未登录，昵称被打码；管理员可发送 /B站登录 扫码"
+            elif seconds:
+                result["note"] = "直播间未开播，没有实时弹幕"
+            return self._tool_json(result)
+        except Exception as e:
+            logger.error(f"[BiliVideo/Tool] 读取直播弹幕失败: {e}")
+            return self._tool_json({"success": False, "error": str(e)})
+
     @llm_tool("bilibili_send_video_danmaku")
     async def bilibili_send_video_danmaku(
         self,
@@ -804,14 +949,7 @@ class BiliVideoPlugin(Star):
             info = await get_video_info(bvid, cookies=cookies)
             if not info:
                 raise RuntimeError(f"未找到视频 {bvid}")
-            pages = info.get("pages") or []
-            if not page:
-                url_page = re.search(r"[?&]p=(\d+)", video or "")
-                page = int(url_page.group(1)) if url_page else 1
-            page = int(page)
-            if not 1 <= page <= len(pages):
-                raise ValueError(f"视频共 {len(pages)} P，page 应在 1-{len(pages)} 之间")
-            part = pages[page - 1]
+            page, part = self._pick_video_page(video, info, page)
             duration = int(part.get("duration") or 0)
             if duration and seconds > duration:
                 raise ValueError(f"time 超出该 P 时长 {duration} 秒")

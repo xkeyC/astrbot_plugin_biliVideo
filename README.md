@@ -5,7 +5,7 @@
 
   <br/>
 
-  <img src="https://img.shields.io/badge/version-v1.4.0-blue" />
+  <img src="https://img.shields.io/badge/version-v1.5.0-blue" />
   <img src="https://img.shields.io/badge/AstrBot-v4.0+-green" />
   <img src="https://img.shields.io/badge/platform-Bilibili-ff69b4" />
   <img src="https://img.shields.io/badge/license-MIT-orange" />
@@ -41,7 +41,7 @@
 | 🛡️ **群聊权限控制** | 支持黑名单 / 白名单模式 |
 | 📱 **小程序链接识别** | 群里分享B站小程序/短链自动推送视频信息 |
 | 🎙️ **字幕 / ASR 双通道** | 平台字幕优先；无字幕时用必剪公共接口或自部署的 local-multimodal-infra 转写（可跟随 AstrBot 的本地多模态服务设置） |
-| 🤖 **Agent 工具** | 向 AstrBot Agent 提供搜索、视频、用户、直播、番剧、专栏、音频、评论、直播拉流、发弹幕/评论等 B站工具 |
+| 🤖 **Agent 工具** | 向 AstrBot Agent 提供搜索、视频、用户、直播、番剧、专栏、音频、评论、弹幕、直播拉流、发弹幕/评论等 B站工具 |
 
 ## 📦 安装
 
@@ -140,6 +140,8 @@ apt install -y ffmpeg
 | `bilibili_get_article` | 专栏文章 / 图文动态的元信息与正文（图片以 `[图片]` 占位）；支持 cv 号、专栏链接、opus 和动态链接 |
 | `bilibili_get_music` | 音频（au 号）信息与带时间轴的歌词，并给出关联视频的 BV 号 |
 | `bilibili_get_comments` | 统一的评论区工具：视频、番剧分集、专栏、图文动态、音频均可，支持热门/最新排序和翻页 |
+| `bilibili_get_video_danmaku` | 读视频（含番剧分集）弹幕：按时间排序，可限定时间段、关键词，超出条数时按时间均匀抽样，并统计弹幕最密集的高能时段；一次最多读 2 小时 |
+| `bilibili_get_live_danmaku` | 读直播间弹幕：最近的历史弹幕 + 实时监听 0-60 秒（弹幕、醒目留言、礼物数、观看人数），未登录时昵称打码 |
 | `bilibili_send_video_danmaku` | 用登录账号向视频（含番剧分集）发弹幕：可指定时间点（秒或 mm:ss）、分P（默认取链接 `?p=`）、滚动/顶部/底部和颜色，最多 100 字 |
 | `bilibili_send_live_danmaku` | 用登录账号向直播间发弹幕；支持房间号（含短号）、直播间链接、`UID:数字`，长度上限由账号等级决定 |
 | `bilibili_send_comment` | 用登录账号发评论或回复：视频、番剧分集、专栏、图文动态、音频均可；`root` 填主楼 rpid 回复主楼，再加 `parent` 回复楼中楼 |
@@ -387,6 +389,8 @@ Scan the QR code with the Bilibili mobile app.
 | `bilibili_get_article` | Article (cv) or image-text post (opus) metadata and body text |
 | `bilibili_get_music` | Audio track (au) info and timestamped lyrics, plus the linked video BV id |
 | `bilibili_get_comments` | Comments for videos, bangumi episodes, articles, posts, and audio tracks (hot/latest, paginated) |
+| `bilibili_get_video_danmaku` | Read video (and bangumi episode) danmaku sorted by time, with optional time range and keyword, even sampling past the limit, and the densest minutes; up to 2 hours per call |
+| `bilibili_get_live_danmaku` | Read live danmaku: recent history plus 0-60 s of live listening (danmaku, super chats, gift count, viewers); names are masked when not logged in |
 | `bilibili_send_video_danmaku` | Send a danmaku to a video (bangumi episodes too) from the logged-in account: time point (seconds or mm:ss), page (defaults to the link's `?p=`), scroll/top/bottom, color; up to 100 chars |
 | `bilibili_send_live_danmaku` | Send a danmaku to a live room from the logged-in account; accepts room id (short ids too), room link, or `UID:<n>` |
 | `bilibili_send_comment` | Post a comment or reply from the logged-in account on videos, bangumi episodes, articles, posts, and audio tracks; `root` = top-level rpid to reply to it, plus `parent` to reply inside a thread |
